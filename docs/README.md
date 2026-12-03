@@ -1,5 +1,10 @@
 # `icc` ブランチ
 
+> **このブランチは `morino`。** `icc` をコピーし、トラフィックを**上りのみ (ACK あり)** にして、
+> 下りの PER を **ACK の PER** で測る構成に変えたもの。上り PER は送信1回ごと、測定は
+> simultaneous (single-query) のみで1ラン 260 s。変更点と理由は **`docs/morino.md`** を参照。
+> 以下は `icc` の説明で、PER の定義・時間軸・sequential に関する記述は morino では当てはまらない。
+
 2つの PAN が隣接したとき、自分の PAN 側の観測だけから相手の干渉を検知できるか ――
 という実験の、**判定手法を3つ並べて比べる構成**。`save` ブランチ (提案手法1つを
 F1 と AUC の両方で、sequential/simultaneous 両モードについて評価する) から、

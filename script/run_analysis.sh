@@ -5,7 +5,7 @@
 # sbatch_jobs.sh の最後と sbatch_reanalyze.sh の両方がこれを呼ぶ。
 # 手順を2箇所に書くと片方だけ直して静かにずれるので、唯一の定義元にする。
 #
-# 測定モードは simultaneous 固定 (analyze_csv.py の「測定モード」節を参照)。
+# 測定モードは simultaneous 固定 (analyze_csv.py の「測定モード」節、docs/morino.md §4)。
 #
 # 出力:
 #   plots/interference_detection_results_simultaneous.csv   検知結果 (900行)
@@ -26,9 +26,9 @@ fi
 
 cd "$CMD_DIR" || exit 1
 
-# 両方の測定モードを解析する (single-query = simultaneous / multi-query = sequential)。
-# 同じ simulation_results.csv の別の列を読むだけ (docs/save_features.md)。
-for MODE in simultaneous sequential; do
+# morino ブランチは simultaneous (single-query) のみ。新しい PER は MAC カウンタを
+# 使わないので sequential は存在しない (docs/morino.md §4)。
+for MODE in simultaneous; do
     echo "--- 解析 (3手法, $MODE) ---"
     if ! python3 "$SCRIPT_DIR/analyze_csv.py" --mode "$MODE"; then
         echo "エラー: analyze_csv.py --mode $MODE に失敗しました" >&2

@@ -52,9 +52,8 @@ fi
 EXPECTED_ROWS=900
 EXPECTED_METHODS=3
 STATUS=0
-# 両モードの検知結果CSVを確かめる (simultaneous = single-query / sequential = multi-query)
-for CSV in "$CMD_DIR/plots/interference_detection_results_simultaneous.csv" \
-           "$CMD_DIR/plots/interference_detection_results.csv"; do
+# morino ブランチは simultaneous (single-query) のみ (docs/morino.md §4)
+for CSV in "$CMD_DIR/plots/interference_detection_results_simultaneous.csv"; do
     NAME=$(basename "$CSV")
     if [ ! -f "$CSV" ]; then
         echo "エラー: $NAME がありません" >&2
@@ -93,6 +92,6 @@ if [ "$STATUS" -ne 0 ]; then
 fi
 
 echo "========================================"
-echo "再解析が完了しました (single-query / multi-query の両方)"
+echo "再解析が完了しました (single-query)"
 echo "  図の一覧はジョブのログ (plot_figures.sh の出力) を参照"
 echo "========================================"

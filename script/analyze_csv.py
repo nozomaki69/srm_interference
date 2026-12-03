@@ -87,7 +87,9 @@ RSSI_BIN_ANCHOR_OFFSET_DBM = 3.0
 # 図に出す呼び名は simultaneous = single-query、sequential = multi-query。
 MEASUREMENT_MODE = "simultaneous"
 COLUMN_SUFFIX = "_simultaneous"
-MEASUREMENT_MODES = ("simultaneous", "sequential")
+# morino ブランチは simultaneous のみ。新しい PER は MAC カウンタを使わないので
+# sequential (5カウンタの時間分割) は存在しない (docs/morino.md §4)。
+MEASUREMENT_MODES = ("simultaneous",)
 
 
 def set_measurement_mode(mode):
@@ -256,64 +258,51 @@ def make_empty_condition_data():
 
 
 # ============================================================
-# PER の定義（このブランチ = one_side_correct_measure）
+# PER の定義（このブランチ = morino）
 # ============================================================
-# 分母は correct_mesure と同じ「MAC再送カウンタ4種の和」のまま、
-# **分子だけを受信側が実際に受信したデータフレーム数に置き換える**。
+# トラフィックは上り (端末 -> コーディネータ) だけで、ACK あり。
+# 両方向とも「送信1回ごと」の誤り率にする (docs/morino.md §3)。
 #
-#   PER = 1 - (受信側が受信したデータフレーム数) / (macTxSuccessCount + macRetryCount
-#                                                 + macMultipleRetryCount + macTxFailCount)
+#   上り PER = 1 - UL_Rx  / UL_Tx
+#       UL_Tx : 端末の Data 送信の試行回数 (再送を含む Tx-DATA の行数)
+#       UL_Rx : コーディネータが受信した Data (RxFrame + RxDupFrame)
+#   下り PER = 1 - ACK_Rx / ACK_Tx
+#       ACK_Tx: コーディネータがその端末に返した ACK の数 (Tx-ACK)
+#       ACK_Rx: 端末が受理した ACK の数 (RxFrame, FrameType= ACK)
 #
-# correct_mesure は送信側から見た指標だった:
+# ACK は再送されないので、ACK の PER は自然に送信1回ごとになる。上りもそれに
+# 揃えて試行回数を分母にする。icc の one-side 定義 (分母 = MAC カウンタ4種の和)
+# と違い、分子の受信は1回の送信に高々1回しか対応しないので、構造上 PER は [0, 1]
+# に収まる。ただし ImmAck にはアドレスが無く、他 PAN の ACK と Seq が偶然一致すると
+# 端末が受理するので、ACK_Rx > ACK_Tx は原理的には起こり得る。範囲外になった件数を
+# CLIP_STATS で必ず出し、0 (かそれに近い) ことを確認する。
 #
-#   PER = macTxFailCount / (4カウンタの和)
-#
-# こちらは「再送上限まで粘ってもACKが返らなかったフレームの割合」で、送信側のACK
-# 受信状況だけで決まる。対してこのブランチは受信側の受信数を直接使うので、
-# 送達を受信側から片側 (one side) で測ることになる。
-#
-# 分母は「決着のついたフレーム数」なので、CSMAでチャネルを取れずに落ちたフレーム
-# (macCsmaFailCount) と、シミュレーション終了時点でまだACK待ちだったフレーム
-# (PANn_*_Unresolved) は correct_mesure と同様に外れたままになる。
-#
-# ★注意: この定義は構造的に PER >= 0 を保証しない★
-# 分母は「フレーム数」だが、分子の受信数は create_csv.py が Ev= RxFrame を
-# 1行ごとに数えたもので、**再送されたフレームの重複受信もそのまま加算される**
-# (ACKだけが失われた場合、受信側は同じフレームを2回以上受け取る)。
-# したがって 受信数 > 分母 となり得て、1 - 受信数/分母 が負になる。
-# ここでは [0, 1] にクリップし、クリップが起きた回数を診断値として数える。
-# correct_mesure のコメントが受信数ベースを採らない理由として挙げていたのが
-# まさにこの重複受信の問題なので、クリップ頻度は必ず確認すること。
-CLIP_STATS = {"negative": 0, "total": 0}
+# 分母が 0 の端末 (1フレームもコーディネータに届かなかった端末) は 0.0 を返す。
+# そういう端末は平均 RSSI が 0 (番兵) になり、_iter_seeds() で除外されるので
+# スコアには入らない。
+CLIP_STATS = {"out_of_range": 0, "total": 0}
 
 
-def _one_side_per(r, idx, pan, dev, direction):
-    """受信側の受信数を分子にした PER を返す。
-
-    direction は "ul" (デバイス -> コーディネータ) または "dl" (コーディネータ -> デバイス)。
-    分母に使う再送カウンタの接頭辞と、分子に使う受信数の列名が方向で変わる。
-    """
-    sfx = COLUMN_SUFFIX
-    if direction == "ul":
-        prefix = f"{pan}_Dev{dev}_to_Co_"
-        n_rx = r[idx[f"{pan}_PC_Rx_from_Dev{dev}{sfx}"]]
-    else:
-        prefix = f"{pan}_Co_to_Dev{dev}_"
-        n_rx = r[idx[f"{pan}_Dev{dev}_Rx_from_PC{sfx}"]]
-
-    total = (r[idx[prefix + "macTxSuccessCount" + sfx]]
-             + r[idx[prefix + "macRetryCount" + sfx]]
-             + r[idx[prefix + "macMultipleRetryCount" + sfx]]
-             + r[idx[prefix + "macTxFailCount" + sfx]])
-    if total <= 0:
+def _ratio_per(n_rx, n_tx):
+    """1 - n_rx / n_tx を [0, 1] にクリップして返す。範囲外は CLIP_STATS に数える。"""
+    if n_tx <= 0:
         return 0.0
-
-    per = 1.0 - (n_rx / total)
+    per = 1.0 - (n_rx / n_tx)
     CLIP_STATS["total"] += 1
-    if per < 0.0:
-        CLIP_STATS["negative"] += 1
-        return 0.0
-    return per if per <= 1.0 else 1.0
+    if per < 0.0 or per > 1.0:
+        CLIP_STATS["out_of_range"] += 1
+        return min(max(per, 0.0), 1.0)
+    return per
+
+
+def _ul_per(r, idx, pan, dev):
+    """上り (端末 -> コーディネータ) の Data の PER (送信1回ごと)。"""
+    return _ratio_per(r[idx[f"{pan}_Dev{dev}_UL_Rx"]], r[idx[f"{pan}_Dev{dev}_UL_Tx"]])
+
+
+def _ack_per(r, idx, pan, dev):
+    """下り (コーディネータ -> 端末) の ACK の PER。"""
+    return _ratio_per(r[idx[f"{pan}_Dev{dev}_ACK_Rx"]], r[idx[f"{pan}_Co_to_Dev{dev}_ACK_Tx"]])
 
 
 def load_and_aggregate(csv_file):
@@ -368,10 +357,9 @@ def load_and_aggregate(csv_file):
 
             # --- PAN1 ---
             for dev in PAN1_DEVS:
-                # 上り (デバイス -> PC) と下り (PC -> デバイス) で、それぞれ
-                # 受信側の受信数を分子にしたPERを出す。定義は _one_side_per() を参照。
-                ul_per = _one_side_per(r, idx, "PAN1", dev, "ul")
-                dl_per = _one_side_per(r, idx, "PAN1", dev, "dl")
+                # 上りは Data、下りは ACK の PER (どちらも送信1回ごと)。
+                ul_per = _ul_per(r, idx, "PAN1", dev)
+                dl_per = _ack_per(r, idx, "PAN1", dev)
 
                 rssi = r[idx[f"PAN1_PC_RSSI_Avg_from_Dev{dev}{COLUMN_SUFFIX}"]]
 
@@ -384,10 +372,9 @@ def load_and_aggregate(csv_file):
 
             # --- PAN2 ---
             for dev in PAN2_DEVS:
-                # 上り (デバイス -> PC) と下り (PC -> デバイス) で、それぞれ
-                # 受信側の受信数を分子にしたPERを出す。定義は _one_side_per() を参照。
-                ul_per = _one_side_per(r, idx, "PAN2", dev, "ul")
-                dl_per = _one_side_per(r, idx, "PAN2", dev, "dl")
+                # 上りは Data、下りは ACK の PER (どちらも送信1回ごと)。
+                ul_per = _ul_per(r, idx, "PAN2", dev)
+                dl_per = _ack_per(r, idx, "PAN2", dev)
 
                 rssi = r[idx[f"PAN2_PC_RSSI_Avg_from_Dev{dev}{COLUMN_SUFFIX}"]]
 
@@ -402,21 +389,15 @@ def load_and_aggregate(csv_file):
         print(f"--- 負荷グリッド {sorted(allowed_loads)} に無い行を {n_skipped} 件"
               " 読み飛ばしました ---")
 
-    # 受信数ベースのPERは重複受信で負になり得る。どれだけ起きたかを必ず出す。
-    # 割合が大きいなら、この定義は「ACK損失が損失として現れない」という
-    # correct_mesure のコメントが指摘していた問題に実際にぶつかっている。
+    # PER が [0, 1] の外に出た件数。構造上ほぼ 0 のはず (ImmAck の Seq の偶然一致で
+    # ACK_Rx > ACK_Tx になったときだけ起きる)。多ければカウントの取り方を疑うこと。
     n_total = CLIP_STATS["total"]
-    n_neg = CLIP_STATS["negative"]
+    n_out = CLIP_STATS["out_of_range"]
     if n_total > 0:
         print(
-            f"--- PER clip: 受信数 > 分母 となり 0 にクリップした件数 "
-            f"{n_neg} / {n_total} ({100.0 * n_neg / n_total:.2f}%) ---"
+            f"--- PER clip: [0, 1] の外に出てクリップした件数 "
+            f"{n_out} / {n_total} ({100.0 * n_out / n_total:.4f}%) ---"
         )
-        if n_neg > 0:
-            print(
-                "    (再送フレームの重複受信によるもの。割合が大きい場合、"
-                "この PER 定義は ACK 損失を損失として捉えられていない)"
-            )
     return data
 
 
@@ -770,8 +751,8 @@ def main():
                     "(図は plot_detection_lines.py の担当)。")
     parser.add_argument(
         "--mode", choices=MEASUREMENT_MODES, default="simultaneous",
-        help="simultaneous: 全メトリックを W0 で同時に測る (single-query。既定) / "
-             "sequential: メトリックごとに窓を分けて順に測る (multi-query)")
+        help="simultaneous: 測定窓 20-220s で全カウントを数える (single-query)。"
+             "morino ブランチはこれのみ")
     args = parser.parse_args()
     set_measurement_mode(args.mode)
     print(f"--- 測定モード: {MEASUREMENT_MODE} (列の接尾辞 '{COLUMN_SUFFIX}') ---")

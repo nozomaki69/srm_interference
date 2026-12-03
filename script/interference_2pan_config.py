@@ -118,57 +118,34 @@ SIMULATION_SEEDS = 100
 # 干渉ではなく推定誤差を測ってしまう。窓100sだと50kbps・低負荷側で
 # n=3発程度しか出ず、F1が「全部陽性」の縮退解(0.667)に張り付いていた。
 #
-# --- メトリックの時間分割測定 (このブランチの方針) ---
-# IEEE 802.15.4 の標準化文書では macTxSuccessCount / macRetryCount /
-# macMultipleRetryCount / macTxFailCount / macRxSuccessCount を同時に測定できない。
-# そこで 1 メトリックあたり WINDOW_DURATION_SEC の窓を順に割り当て、
-# 測定区間全体を 5 窓 = 1000s とする。
+# --- 測定窓 (morino ブランチの方針) ---
+# 上り PER も下り (ACK) PER も、送信と受信のイベント数から直接出す
+# (docs/morino.md §3)。MAC カウンタ (macTxSuccessCount など) は使わないので、
+# icc の sequential (5カウンタを 200s ずつ順に測る) は持たない。
+# 窓は1つだけで、全カウントをそこで数える (simultaneous / single-query)。
 #
-#     0 –   20       ウォームアップ
-#    20 –  220   W0  macTxSuccessCount
-#   220 –  420   W1  macRetryCount
-#   420 –  620   W2  macMultipleRetryCount
-#   620 –  820   W3  macTxFailCount
-#   820 – 1020   W4  macRxSuccessCount
-#  1020 – 1060       ドレイン
+#     0 –  20       ウォームアップ (送信なし)
+#    20 – 220       測定窓 (アプリが上りのデータを生成する)
+#   220 – 260       ドレイン
 #
 # 窓のゲーティングは create_csv.py が trace のタイムスタンプ (parts[1]) を見て行う。
-# シミュレータ側 (driot / base_simulator) は一切変更しない。フレーム自体は窓に
-# 関係なく流れており、変わるのは「数えるかどうか」だけなので、後処理での
-# ゲーティングは実機の挙動と等価になる。
-#
-# macCsmaFailCount はこの構成では測定しない (PER に使っていないため)。
+# シミュレータ側 (driot / base_simulator) は一切変更しない。
 MEASURE_START_SEC = 20.0
 WINDOW_DURATION_SEC = 200.0
-METRIC_WINDOW_ORDER = ["tx_success", "retry", "multi_retry", "tx_fail", "rx_success"]
 
-MEASURE_DURATION_SEC = WINDOW_DURATION_SEC * len(METRIC_WINDOW_ORDER)
+MEASURE_DURATION_SEC = WINDOW_DURATION_SEC
 MEASURE_END_SEC = MEASURE_START_SEC + MEASURE_DURATION_SEC
-# ドレインは従来どおり 40s。役割は「終端付近のフレームを捌き切る」ことで、
-# 必要な長さは窓の長さではなくフレームの滞留時間で決まるため、窓を5倍にしても
-# 比例させる必要はない。
+# ドレインは icc と同じ 40s。役割は「終端付近のフレームを捌き切る」ことで、
+# 必要な長さは窓の長さではなくフレームの滞留時間で決まる。
 DRAIN_DURATION_SEC = 40.0
 SIM_DURATION_SEC = MEASURE_END_SEC + DRAIN_DURATION_SEC
 
-# 全メトリックを同じ窓で同時に測る方式 (simultaneous) の窓。
-# IEEE 802.15.4 の標準では5つのカウンタを同時に測れないのでこれは実現できない。
-# 時間分割 (sequential) のコストを測るための参照として置いている。
-# W0 を使うのは、現行設定の 20-220s をそのまま再現するため。1メトリックあたりの
-# 観測時間が sequential と等しくなるので、時間分割そのもののコストだけを分離できる。
-SIMULTANEOUS_WINDOW_INDEX = 0
-
-
-def metric_window(metric):
-    """メトリック名 -> (開始秒, 終了秒)。区間は [start, end) で終端を含まない。"""
-    i = METRIC_WINDOW_ORDER.index(metric)
-    start = MEASURE_START_SEC + i * WINDOW_DURATION_SEC
-    return start, start + WINDOW_DURATION_SEC
-
 
 def simultaneous_window():
-    """simultaneous の窓 (全メトリックをここで同時に測る)。"""
-    start = MEASURE_START_SEC + SIMULTANEOUS_WINDOW_INDEX * WINDOW_DURATION_SEC
-    return start, start + WINDOW_DURATION_SEC
+    """測定窓 [start, end)。全カウントをここで数える。終端は含まない。"""
+    return MEASURE_START_SEC, MEASURE_START_SEC + WINDOW_DURATION_SEC
+
+
 MY_TRACE_TAGS = ['Mac'] #MY_TRACE_TAGS = ['Application']
 
 # --- DrIot MAC/PHY のタイミングパラメータ ---
@@ -193,7 +170,10 @@ FSK_PREAMBLE_REPETITION = 4     # driot-fsk-preamble-repetion-number
 SHR_SYMBOLS = 8 * FSK_PREAMBLE_REPETITION + 16  # プリアンブル8bit * 繰り返し数 + SFD 16bit
 PHR_SYMBOLS = 16        # SUN2FSKのPHYヘッダ
 ACK_PSDU_BYTES = 3      # ImmAckFrame: FrameControl 2B + SequenceNumber 1B
-APPS_PER_PAN = NUM_DEVICE * 2   # コーディネータの下り30 + デバイスの上り30
+# morino ブランチは上りのみ (デバイス -> コーディネータの30アプリ)。下りのデータは流さない。
+# 容量を分け合うアプリ数を30にするので、負荷 x% の意味 (飽和容量に対する比) は icc と同じ
+# (1アプリあたりのレートは icc の2倍になる)。docs/morino.md §2。
+APPS_PER_PAN = NUM_DEVICE
 
 DATA_FRAME_SYMBOLS = SHR_SYMBOLS + PHR_SYMBOLS + FRAME_SIZE * 8
 ACK_FRAME_SYMBOLS = SHR_SYMBOLS + PHR_SYMBOLS + ACK_PSDU_BYTES * 8
@@ -386,17 +366,8 @@ def generate_batch(combos):
             "preamble_power": CHANNELS[bandwidth_pattern[0]]["rx_sensitivity_dbm"],
             "ed_threshold_dbm": ED_THRESHOLDS[bandwidth_pattern[0]],
         }
-        for dev_id in DEVICE_ID_1:
-            coordinator_node_1["cbr_applications"].append({
-                    "dst": dev_id,  # Coordinator 1宛て
-                    "pps": offered_load_pps(CHANNELS[bandwidth_pattern[0]]["bitrate_kbps"], offered_load_pan1),
-                    "start": MEASURE_START_SEC,
-                    "end": MEASURE_END_SEC,
-                    "jitter": COORD_START_JITTER_SEC,
-                    "payload_size": FRAME_SIZE - 15,  # MACヘッダを引いたサイズ
-                    "is_ack_required": True,
-                    "distribution": TRAFFIC_DISTRIBUTION,
-            })
+        # morino: コーディネータの下りデータ (CBR) は流さない。下りの PER は
+        # 上りのデータに返す ACK から測る (docs/morino.md §3)。
         all_nodes.append(coordinator_node_1)
 
         coordinator_node_2 = {
@@ -414,17 +385,8 @@ def generate_batch(combos):
             "preamble_power": CHANNELS[bandwidth_pattern[1]]["rx_sensitivity_dbm"],
             "ed_threshold_dbm": ED_THRESHOLDS[bandwidth_pattern[1]],
         }
-        for dev_id in DEVICE_ID_2:
-            coordinator_node_2["cbr_applications"].append({
-                    "dst": dev_id,  # Coordinator 1宛て
-                    "pps": offered_load_pps(CHANNELS[bandwidth_pattern[1]]["bitrate_kbps"], offered_load_pan2),
-                    "start": MEASURE_START_SEC,
-                    "end": MEASURE_END_SEC,
-                    "jitter": COORD_START_JITTER_SEC,
-                    "payload_size": FRAME_SIZE - 15,  # MACヘッダを引いたサイズ
-                    "is_ack_required": True,
-                    "distribution": TRAFFIC_DISTRIBUTION,
-            })
+        # morino: コーディネータの下りデータ (CBR) は流さない。下りの PER は
+        # 上りのデータに返す ACK から測る (docs/morino.md §3)。
         all_nodes.append(coordinator_node_2)
 
         for i, dev_id in enumerate(DEVICE_ID_1):
